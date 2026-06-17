@@ -1,0 +1,165 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Description: >
+  Weld Defect Detection — base infrastructure
+  (S3 bucket, ECR repo, KMS key, SageMaker execution role,
+   Lambda + EventBridge schedule for retraining trigger).
+
+Parameters:
+  ProjectName:
+    Type: String
+    Default: weld-defect-detection
+  BucketSuffix:
+    Type: String
+    Description: Globally-unique suffix appended to the S3 bucket name
+  PipelineName:
+    Type: String
+    Default: WeldDefectPipeline
+  RetrainScheduleExpression:
+    Type: String
+    Default: "cron(0 3 ? * SUN *)"   # weekly Sunday 03:00 UTC
+
+Resources:
+
+  # -------------------------- Storage -----------------------------------------
+  KmsKey:
+    Type: AWS::KMS::Key
+    Properties:
+      Description: !Sub "${ProjectName} encryption"
+      EnableKeyRotation: true
+      KeyPolicy:
+        Version: "2012-10-17"
+        Statement:
+          - Sid: AllowRoot
+            Effect: Allow
+            Principal: { AWS: !Sub "arn:aws:iam::${AWS::AccountId}:root" }
+            Action: "kms:*"
+            Resource: "*"
+
+  DataBucket:
+    Type: AWS::S3::Bucket
+    Properties:
+      BucketName: !Sub "${ProjectName}-${BucketSuffix}"
+      VersioningConfiguration: { Status: Enabled }
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+          - ServerSideEncryptionByDefault:
+              SSEAlgorithm: aws:kms
+              KMSMasterKeyID: !GetAtt KmsKey.Arn
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+
+  EcrRepo:
+    Type: AWS::ECR::Repository
+    Properties:
+      RepositoryName: !Sub "${ProjectName}-yolo"
+      ImageScanningConfiguration: { ScanOnPush: true }
+      EncryptionConfiguration: { EncryptionType: AES256 }
+
+  # -------------------------- IAM ---------------------------------------------
+  SageMakerExecutionRole:
+    Type: AWS::IAM::Role
+    Properties:
+      # Suffixed so multiple stacks (or re-runs after rollback) don't collide
+      # with an existing role of the same name in the target account.
+      RoleName: !Sub "SageMakerExecutionRole-${BucketSuffix}"
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service:
+                - sagemaker.amazonaws.com
+                - events.amazonaws.com
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - arn:aws:iam::aws:policy/AmazonSageMakerFullAccess
+        - arn:aws:iam::aws:policy/AmazonS3FullAccess
+        - arn:aws:iam::aws:policy/AmazonEC2ContainerRegistryFullAccess
+        - arn:aws:iam::aws:policy/CloudWatchLogsFullAccess
+      Policies:
+        # AmazonS3FullAccess gives bucket access but does NOT grant decrypt
+        # on the customer-managed KMS key used to encrypt the bucket.
+        # Without this, SageMaker jobs fail at the data-download step with
+        #   "AccessDenied (403): ... kms:Decrypt on resource: ..."
+        - PolicyName: BucketKmsAccess
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Effect: Allow
+                Action:
+                  - kms:Decrypt
+                  - kms:GenerateDataKey
+                  - kms:Encrypt
+                  - kms:DescribeKey
+                  - kms:ReEncrypt*
+                Resource: !GetAtt KmsKey.Arn
+
+  # -------------------------- Lambda + EventBridge ---------------------------
+  RetrainLambdaRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal: { Service: lambda.amazonaws.com }
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - arn:aws:iam::aws:policy/service-role/AWSLambdaBasicExecutionRole
+      Policies:
+        - PolicyName: StartPipeline
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Effect: Allow
+                Action:
+                  - sagemaker:StartPipelineExecution
+                  - sagemaker:DescribePipeline
+                Resource: "*"
+
+  RetrainLambda:
+    Type: AWS::Lambda::Function
+    Properties:
+      FunctionName: !Sub "${ProjectName}-trigger"
+      Runtime: python3.11
+      Handler: lambda_handler.lambda_handler
+      Role: !GetAtt RetrainLambdaRole.Arn
+      Timeout: 60
+      Environment:
+        Variables:
+          PIPELINE_NAME: !Ref PipelineName
+      Code:
+        ZipFile: |
+          import json, os, boto3
+          sm = boto3.client("sagemaker")
+          def lambda_handler(event, context):
+              resp = sm.start_pipeline_execution(PipelineName=os.environ["PIPELINE_NAME"])
+              return {"statusCode": 200, "body": resp["PipelineExecutionArn"]}
+
+  RetrainScheduleRule:
+    Type: AWS::Events::Rule
+    Properties:
+      Name: !Sub "${ProjectName}-retrain"
+      ScheduleExpression: !Ref RetrainScheduleExpression
+      State: ENABLED
+      Targets:
+        - Id: RetrainLambdaTarget
+          Arn: !GetAtt RetrainLambda.Arn
+
+  RetrainSchedulePermission:
+    Type: AWS::Lambda::Permission
+    Properties:
+      FunctionName: !Ref RetrainLambda
+      Action: lambda:InvokeFunction
+      Principal: events.amazonaws.com
+      SourceArn: !GetAtt RetrainScheduleRule.Arn
+
+Outputs:
+  BucketName: { Value: !Ref DataBucket }
+  EcrRepoUri: { Value: !GetAtt EcrRepo.RepositoryUri }
+  RoleArn:    { Value: !GetAtt SageMakerExecutionRole.Arn }
+  LambdaArn:  { Value: !GetAtt RetrainLambda.Arn }
+  KmsKeyArn:  { Value: !GetAtt KmsKey.Arn }

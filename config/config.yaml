@@ -1,0 +1,223 @@
+# =============================================================================
+# Weld Defect Detection - Central Configuration
+# Add / edit values here. All scripts read this file via scripts.utils.load_config
+# =============================================================================
+
+project:
+  name: weld-defect-detection
+  version: "1.0.0"
+  description: "End-to-end YOLO object detection for weld defects on AWS SageMaker"
+
+# ----------------------------- Dataset ---------------------------------------
+dataset:
+  # Local paths (relative to repo root / dataset folder)
+  root: "."
+  train_images: "train/images"
+  train_labels: "train/labels"
+  val_images:   "valid/images"
+  val_labels:   "valid/labels"
+  test_images:  "test/images"
+  test_labels:  "test/labels"
+  data_yaml:    "data.yaml"
+
+  # Class names MUST match data.yaml (order = class id)
+  classes:
+    - "Bad Weld"
+    - "Good Weld"
+    - "Defect"
+
+  image_ext: [".jpg", ".jpeg", ".png"]
+
+# ----------------------------- AWS -------------------------------------------
+# NOTE: account_id, role_arn and s3.bucket are normally overridden by .env,
+# which is rewritten automatically by bat\11_cfn_deploy.bat after a successful
+# CloudFormation deploy. The values below are only fallbacks for local dry-runs.
+aws:
+  region: "ap-south-1"
+  account_id: "488772165650"
+  role_arn:   "arn:aws:iam::488772165650:role/SageMakerExecutionRole-echoisoff"
+
+  s3:
+    bucket: "weld-defect-detection-echoisoff"
+    prefix_raw:        "raw/"
+    prefix_processed:  "processed/"
+    prefix_manifest:   "manifests/"
+    prefix_models:     "models/"
+    prefix_outputs:    "outputs/"
+    prefix_monitoring: "monitoring/"
+
+  ecr:
+    repository: "weld-defect-detection-yolo"   # matches ${ProjectName}-yolo in infra/cloudformation.yaml
+    image_tag:  "latest"
+
+# ----------------------------- SageMaker -------------------------------------
+sagemaker:
+  pipeline_name: "WeldDefectPipeline"
+  model_package_group: "WeldDefectModelGroup"
+
+  # SageMaker pre-built Deep Learning Container (DLC) used by all jobs.
+  # Switching to a different framework version is the only knob needed to
+  # upgrade; no Docker build/push step is required.
+  framework:
+    name:             "pytorch"
+    version:          "2.3.0"     # PyTorch version baked into the DLC
+    py_version:       "py311"
+    accelerator:      "gpu"       # PRODUCTION: GPU DLC for training/inference (requires GPU quota)
+    # accelerator:    "cpu"       # FREE-TIER fallback
+    cpu_accelerator:  "cpu"       # always cpu for processing jobs
+
+  # =========================================================================
+  # COST PROFILE: MINIMAL (free-tier / test account)
+  # ~$0.22/hr total when everything is running (processing + training)
+  # ~$0.06/hr steady-state with only the endpoint up.
+  #
+  # PRODUCTION UPGRADE: when the customer AWS account is ready, swap the
+  # commented "PRODUCTION" lines in each block, set `accelerator: "gpu"`
+  # above, and (optionally) bump `model.epochs` back to 100.
+  # =========================================================================
+
+  processing:
+    instance_type:  "ml.m5.xlarge"   # PRODUCTION: 4 vCPU, $0.23/hr (faster preprocess)
+    # instance_type: "ml.t3.medium" # FREE-TIER fallback
+    instance_count: 1
+    volume_size_gb: 30
+
+  training:
+    instance_type:  "ml.g4dn.xlarge" # PRODUCTION: 1x T4 GPU, $0.736/hr (requires quota L-3F53BF0F >= 1)
+    # instance_type: "ml.m5.large"  # FREE-TIER CPU fallback
+    instance_count: 1
+    volume_size_gb: 50               # larger for GPU runs (datasets, checkpoints)
+    max_run_seconds: 14400           # 4 h hard cap to prevent runaway cost
+
+  endpoint:
+    # ----- Always-on real-time endpoint (LEGACY / on-demand only) -----
+    # The cost-optimized multi-model flow deploys via SERVERLESS INFERENCE
+    # instead (see `serverless_endpoint` below). The values here are kept for
+    # the legacy single-YOLO `bat\08_deploy.bat` path.
+    name: "weld-defect-endpoint"
+    instance_type: "ml.t2.medium"    # CPU $0.056/hr  (legacy path)
+    initial_instance_count: 1
+    data_capture_sampling_pct: 30
+    autoscaling:
+      enabled:           false       # PRODUCTION: true
+      min_capacity:      1
+      max_capacity:      4
+      target_invocations_per_instance: 20
+
+  # ----- Serverless Inference (DEFAULT for multi-model flow) -----
+  # Pay-per-request, $0 idle. Cold-start ~10-30 s after 15 min of no traffic.
+  # Memory must be in {1024, 2048, 3072, 4096, 5120, 6144} MB.
+  serverless_endpoint:
+    name:           "weld-defect-serverless"
+    memory_size_mb: 4096    # enough for YOLOv8m / Faster R-CNN ResNet50-FPN
+    max_concurrency: 5      # max concurrent invocations (1..200)
+
+  monitoring:
+    schedule_name: "weld-defect-monitor"
+    schedule_expression: "cron(0 * ? * * *)"   # hourly
+
+# ============================================================================
+#  MULTI-MODEL BENCHMARK & HPO (cost-optimized)
+# ============================================================================
+# Architecture:
+#   1. SCREEN  -- run each model once at low epoch budget (sequentially because
+#                 ml.g4dn.xlarge training quota = 1 in this account). Cheapest
+#                 way to discover which models are even competitive on our data.
+#   2. RANK    -- sort by validation mAP@0.5, keep `keep_top_n` winners.
+#   3. HPO     -- run SageMaker Automatic Model Tuning (Bayesian) only on the
+#                 winners. Parallelism is forced to 1 to fit the quota.
+#   4. FINAL   -- one full-budget training run using the best hyperparameters
+#                 from the best-of-best.
+#   5. DEPLOY  -- register in Model Registry, deploy to Serverless Inference.
+#
+# Every job runs as Managed Spot to cut compute cost ~70%.
+# ============================================================================
+models:
+  # Each entry: (key, adapter, base hyperparams). `key` is passed as the
+  # MODEL_NAME hyperparameter and dispatches to the matching ModelAdapter.
+  - key: "yolov8n"
+    adapter: "yolo"
+    arch: "yolov8n.pt"
+  - key: "yolov8s"
+    adapter: "yolo"
+    arch: "yolov8s.pt"
+  - key: "yolov8m"
+    adapter: "yolo"
+    arch: "yolov8m.pt"
+  - key: "fasterrcnn_r50"
+    adapter: "torchvision"
+    arch: "fasterrcnn_resnet50_fpn"
+  - key: "retinanet_r50"
+    adapter: "torchvision"
+    arch: "retinanet_resnet50_fpn"
+
+hpo:
+  # ----- Phase 1: SCREEN (5 single trainings, low epoch budget) -----
+  screen:
+    epochs:        10
+    imgsz:         640
+    use_spot:      true
+    max_wait:      7200      # 2 h hard cap incl. spot interruption retries
+    keep_top_n:    2         # take top-2 models forward into HPO
+
+  # ----- Phase 2: HYPERPARAMETER TUNING (per surviving model) -----
+  tune:
+    max_jobs:       6        # total trials per surviving model
+    max_parallel:   1        # quota = 1, so no parallelism
+    strategy:       "Bayesian"
+    epochs:         15       # short epoch budget per trial
+    use_spot:       true
+    objective_metric: "validation:mAP_0.5"
+    objective_type:   "Maximize"
+
+  # ----- Phase 3: FINAL TRAINING of the overall winner -----
+  final:
+    epochs:   50
+    imgsz:    640
+    use_spot: true
+    max_wait: 14400          # 4 h hard cap
+
+  # ----- Search spaces (shared structure across adapters) -----
+  search_space:
+    yolo:
+      lr0:           { type: "continuous-log", min: 0.0001, max: 0.01 }
+      momentum:      { type: "continuous",     min: 0.85,   max: 0.95 }
+      weight_decay:  { type: "continuous-log", min: 0.00001, max: 0.001 }
+      warmup_epochs: { type: "categorical",    values: [1, 3, 5] }
+      batch:         { type: "categorical",    values: [8, 16, 32] }
+      optimizer:     { type: "categorical",    values: ["SGD", "AdamW"] }
+    torchvision:
+      lr0:           { type: "continuous-log", min: 0.0001, max: 0.01 }
+      momentum:      { type: "continuous",     min: 0.85,   max: 0.95 }
+      weight_decay:  { type: "continuous-log", min: 0.00001, max: 0.001 }
+      batch:         { type: "categorical",    values: [2, 4, 8] }
+
+# ----------------------------- LEGACY single-YOLO Training -------------------
+# Kept for backward compatibility with the original pipeline (bat\07/08).
+# The multi-model flow above does NOT read this section.
+model:
+  # Ultralytics YOLO config
+  # PRODUCTION profile (GPU on ml.g4dn.xlarge, T4 16 GB)
+  arch: "yolov8s.pt"            # small model — good speed/accuracy on T4
+  imgsz: 640
+  epochs: 100
+  batch: 16                     # comfortably fits in 16 GB GPU memory at 640px
+  workers: 4                    # ml.g4dn.xlarge has 4 vCPUs
+  optimizer: "AdamW"
+  lr0: 0.001
+  patience: 20
+  device: 0                     # first GPU
+  project_dir: "runs/train"
+  run_name:    "weld-defect"
+  pretrained: true
+
+evaluation:
+  conf_thres: 0.25
+  iou_thres:  0.45
+  metric_threshold_map50: 0.50  # min mAP@0.5 required to register the model
+
+# ----------------------------- Inference -------------------------------------
+inference:
+  conf_thres: 0.25
+  iou_thres:  0.45
+  max_det:    300

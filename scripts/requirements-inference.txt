@@ -1,0 +1,11 @@
+# =============================================================================
+# requirements-inference.txt
+# Installed by SageMaker on top of the pre-built PyTorch DLC inference image
+# when the endpoint container starts.
+#
+# IMPORTANT: pin numpy<2 because the PyTorch 2.3.0 DLC was built against
+#   numpy 1.x. Without this pin, ultralytics' transitive deps (polars) pull
+#   in numpy 2.x and `torch.from_numpy()` raises "Numpy is not available".
+# =============================================================================
+numpy<2,>=1.23.0
+ultralytics>=8.3.0

@@ -1,0 +1,15 @@
+# =============================================================================
+# requirements.txt
+# Auto-installed by SageMaker FrameworkProcessor / Estimator when present
+# inside `source_dir`. Keep in sync with requirements-training.txt.
+#
+# DO NOT add torch / torchvision / pillow -- they ship with the DLC.
+# IMPORTANT: pin numpy<2 because PyTorch 2.3.0 in the DLC was built against
+#   numpy 1.x. Without this pin, ultralytics' transitive deps (polars) pull
+#   in numpy 2.x and `torch.from_numpy()` raises "Numpy is not available".
+# =============================================================================
+numpy<2,>=1.23.0
+ultralytics>=8.3.0
+opencv-python-headless>=4.6.0
+pyyaml>=6.0
+tqdm>=4.66.0

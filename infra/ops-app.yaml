@@ -1,0 +1,330 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Description: >
+  Weld-Defect Ops UI -- EC2 t3.micro + Elastic IP + nginx reverse proxy.
+  HTTP only; HTTP Basic Auth credentials are read from SSM Parameter Store at boot.
+  Deploys the prebuilt app bundle from s3://<DataBucket>/<AppBundleKey>.
+
+Parameters:
+  ProjectName:
+    Type: String
+    Default: weld-defect-detection
+  DataBucket:
+    Type: String
+    Description: S3 bucket holding the project data (and the app bundle artefact).
+  AppBundleKey:
+    Type: String
+    Description: S3 key of the tar.gz app bundle uploaded by scripts/deploy_app.py.
+  EndpointName:
+    Type: String
+    Default: weld-defect-endpoint
+  KmsKeyArn:
+    Type: String
+    Description: Project KMS key ARN (required -- so we can read encrypted capture objects).
+  BasicAuthUser:
+    Type: String
+    Default: weldops
+    Description: HTTP Basic Auth username (password lives in SSM).
+  BasicAuthPassSsmName:
+    Type: String
+    Description: SSM Parameter Store name holding the Basic-Auth password (SecureString).
+  InstanceType:
+    Type: String
+    Default: t3.micro
+    AllowedValues: [t3.micro, t3.small, t3.medium, t4g.small]
+  VpcId:
+    Type: AWS::EC2::VPC::Id
+    Description: VPC the instance + security group live in (use the default VPC).
+  SubnetId:
+    Type: AWS::EC2::Subnet::Id
+    Description: A public subnet inside VpcId where the instance will boot.
+  LatestAmiId:
+    Type: AWS::SSM::Parameter::Value<AWS::EC2::Image::Id>
+    Default: /aws/service/ami-amazon-linux-latest/al2023-ami-kernel-default-x86_64
+  SageMakerRoleArn:
+    Type: String
+    Description: ARN of the SageMaker execution role training jobs / models will use.
+  SourceDirS3Key:
+    Type: String
+    Description: S3 key (under DataBucket) of sourcedir.tar.gz used as SAGEMAKER_SUBMIT_DIRECTORY when launching jobs / deploying models from the UI.
+
+Resources:
+
+  # --- IAM ------------------------------------------------------------------
+  InstanceRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal: { Service: ec2.amazonaws.com }
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - arn:aws:iam::aws:policy/AmazonSSMManagedInstanceCore  # SSM Session Manager (shell access without SSH)
+      Policies:
+        - PolicyName: SageMakerOpsAccess
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Sid: InvokeEndpoint
+                Effect: Allow
+                Action: sagemaker:InvokeEndpoint
+                Resource: !Sub arn:aws:sagemaker:${AWS::Region}:${AWS::AccountId}:endpoint/${EndpointName}
+              - Sid: SageMakerReadOnly
+                Effect: Allow
+                Action:
+                  - sagemaker:DescribeEndpoint
+                  - sagemaker:DescribeEndpointConfig
+                  - sagemaker:DescribeModel
+                  - sagemaker:ListProcessingJobs
+                  - sagemaker:DescribeProcessingJob
+                  - sagemaker:ListTrainingJobs
+                  - sagemaker:DescribeTrainingJob
+                  - sagemaker:ListModelPackageGroups
+                Resource: "*"
+              # Allows the Deploy-from-UI button to register a new model
+              # and roll it onto the live endpoint via UpdateEndpoint.
+              - Sid: SageMakerDeployFromUi
+                Effect: Allow
+                Action:
+                  - sagemaker:CreateModel
+                  - sagemaker:DeleteModel
+                  - sagemaker:CreateEndpointConfig
+                  - sagemaker:DeleteEndpointConfig
+                  - sagemaker:CreateEndpoint
+                  - sagemaker:UpdateEndpoint
+                  - sagemaker:AddTags
+                  - sagemaker:ListTags
+                Resource: "*"
+              # Allows the Run-Training-from-UI button to start / stop
+              # SageMaker training jobs (CreateTrainingJob, StopTrainingJob).
+              - Sid: SageMakerLaunchTraining
+                Effect: Allow
+                Action:
+                  - sagemaker:CreateTrainingJob
+                  - sagemaker:StopTrainingJob
+                Resource: !Sub arn:aws:sagemaker:${AWS::Region}:${AWS::AccountId}:training-job/weld-*
+              - Sid: PassSageMakerExecutionRole
+                Effect: Allow
+                Action: iam:PassRole
+                Resource: !Ref SageMakerRoleArn
+                Condition:
+                  StringEquals:
+                    iam:PassedToService: sagemaker.amazonaws.com
+              - Sid: CloudWatchRead
+                Effect: Allow
+                Action:
+                  - cloudwatch:GetMetricData
+                  - cloudwatch:GetMetricStatistics
+                  - cloudwatch:DescribeAlarms
+                Resource: "*"
+              - Sid: CloudWatchLogsTail
+                Effect: Allow
+                Action:
+                  - logs:DescribeLogStreams
+                  - logs:GetLogEvents
+                  - logs:FilterLogEvents
+                Resource:
+                  - !Sub arn:aws:logs:${AWS::Region}:${AWS::AccountId}:log-group:/aws/sagemaker/*
+                  - !Sub arn:aws:logs:${AWS::Region}:${AWS::AccountId}:log-group:/aws/sagemaker/*:*
+              - Sid: CostExplorer
+                Effect: Allow
+                Action: ce:GetCostAndUsage
+                Resource: "*"
+              - Sid: S3ProjectReadList
+                Effect: Allow
+                Action:
+                  - s3:ListBucket
+                Resource: !Sub arn:aws:s3:::${DataBucket}
+              - Sid: S3ProjectObjects
+                Effect: Allow
+                Action:
+                  - s3:GetObject
+                  - s3:PutObject
+                  - s3:DeleteObject
+                Resource: !Sub arn:aws:s3:::${DataBucket}/*
+              - Sid: SsmReadBasicAuth
+                Effect: Allow
+                Action: ssm:GetParameter
+                Resource: !Sub arn:aws:ssm:${AWS::Region}:${AWS::AccountId}:parameter${BasicAuthPassSsmName}
+        - PolicyName: KmsDecryptIfProvided
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Effect: Allow
+                Action:
+                  - kms:Decrypt
+                  - kms:DescribeKey
+                  - kms:GenerateDataKey
+                Resource: !Ref KmsKeyArn
+
+  InstanceProfile:
+    Type: AWS::IAM::InstanceProfile
+    Properties:
+      Roles: [!Ref InstanceRole]
+
+  # --- Networking -----------------------------------------------------------
+  AppSecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: Weld-Defect ops UI -- HTTP only
+      VpcId: !Ref VpcId
+      SecurityGroupIngress:
+        - IpProtocol: tcp
+          FromPort: 80
+          ToPort: 80
+          CidrIp: 0.0.0.0/0
+          Description: HTTP (Basic Auth enforced at app layer)
+      SecurityGroupEgress:
+        - IpProtocol: -1
+          CidrIp: 0.0.0.0/0
+          Description: All outbound (AWS APIs, package installs)
+
+  # --- EC2 ------------------------------------------------------------------
+  AppInstance:
+    Type: AWS::EC2::Instance
+    Properties:
+      ImageId: !Ref LatestAmiId
+      InstanceType: !Ref InstanceType
+      IamInstanceProfile: !Ref InstanceProfile
+      SubnetId: !Ref SubnetId
+      SecurityGroupIds: [!Ref AppSecurityGroup]
+      Tags:
+        - { Key: Name,        Value: !Sub "${ProjectName}-ops-app" }
+        - { Key: Project,     Value: !Ref ProjectName }
+        - { Key: ManagedBy,   Value: CloudFormation }
+      BlockDeviceMappings:
+        - DeviceName: /dev/xvda
+          Ebs:
+            VolumeSize: 16
+            VolumeType: gp3
+            DeleteOnTermination: true
+      UserData:
+        Fn::Base64: !Sub |
+          #!/bin/bash
+          set -euxo pipefail
+          exec > >(tee /var/log/user-data.log|logger -t user-data -s 2>/dev/console) 2>&1
+
+          # ------------------ packages ------------------
+          dnf -y update
+          curl -fsSL https://rpm.nodesource.com/setup_20.x | bash -
+          dnf -y install nodejs nginx tar gzip
+
+          # ------------------ fetch app bundle ------------------
+          mkdir -p /opt/weld-app
+          aws s3 cp "s3://${DataBucket}/${AppBundleKey}" /tmp/app-bundle.tar.gz --region ${AWS::Region}
+          tar -xzf /tmp/app-bundle.tar.gz -C /opt/weld-app
+          chown -R ec2-user:ec2-user /opt/weld-app
+
+          # ------------------ npm install (server only -- web is prebuilt) ------------------
+          cd /opt/weld-app/app/server
+          sudo -u ec2-user npm install --omit=dev --no-audit --no-fund
+
+          # ------------------ fetch Basic Auth password from SSM ------------------
+          BA_PASS=$(aws ssm get-parameter --region ${AWS::Region} \
+                      --name "${BasicAuthPassSsmName}" \
+                      --with-decryption --query Parameter.Value --output text)
+
+          # ------------------ systemd unit ------------------
+          cat >/etc/systemd/system/weld-ops.service <<EOF
+          [Unit]
+          Description=Weld-Defect Ops UI (Express + React)
+          After=network-online.target
+
+          [Service]
+          Type=simple
+          User=ec2-user
+          WorkingDirectory=/opt/weld-app/app/server
+          Environment=NODE_ENV=production
+          Environment=APP_SERVER_PORT=5174
+          Environment=AWS_REGION=${AWS::Region}
+          Environment=AWS_ACCOUNT_ID=${AWS::AccountId}
+          Environment=S3_BUCKET=${DataBucket}
+          Environment=APP_BASIC_AUTH_USER=${BasicAuthUser}
+          Environment=APP_BASIC_AUTH_PASS=$BA_PASS
+          Environment=SAGEMAKER_ROLE_ARN=${SageMakerRoleArn}
+          Environment=SOURCE_DIR_S3_KEY=${SourceDirS3Key}
+          Environment=KMS_KEY_ARN=${KmsKeyArn}
+          ExecStart=/usr/bin/node src/index.js
+          Restart=always
+          RestartSec=5
+
+          [Install]
+          WantedBy=multi-user.target
+          EOF
+          systemctl daemon-reload
+          systemctl enable --now weld-ops.service
+
+          # ------------------ nginx reverse proxy ------------------
+          # Write a clean nginx.conf (no embedded server block) so our
+          # conf.d/weld-ops.conf becomes the only :80 server. Editing the
+          # default nginx.conf with sed corrupts the http {} block.
+          cat >/etc/nginx/nginx.conf <<'NGINX_EOF'
+          user nginx;
+          worker_processes auto;
+          error_log /var/log/nginx/error.log notice;
+          pid /run/nginx.pid;
+
+          events { worker_connections 1024; }
+
+          http {
+              log_format main '$remote_addr - $remote_user [$time_local] "$request" '
+                              '$status $body_bytes_sent "$http_referer" '
+                              '"$http_user_agent"';
+              access_log /var/log/nginx/access.log main;
+
+              sendfile             on;
+              tcp_nopush           on;
+              keepalive_timeout    65;
+              types_hash_max_size  4096;
+              client_max_body_size 20m;
+
+              include      /etc/nginx/mime.types;
+              default_type application/octet-stream;
+
+              include /etc/nginx/conf.d/*.conf;
+          }
+          NGINX_EOF
+
+          cat >/etc/nginx/conf.d/weld-ops.conf <<'EOF'
+          server {
+              listen 80 default_server;
+              server_name _;
+              client_max_body_size 20m;
+              location / {
+                  proxy_pass http://127.0.0.1:5174;
+                  proxy_http_version 1.1;
+                  proxy_set_header Host $host;
+                  proxy_set_header X-Real-IP $remote_addr;
+                  proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+                  proxy_set_header X-Forwarded-Proto $scheme;
+                  proxy_read_timeout 120s;
+              }
+          }
+          EOF
+          nginx -t
+          systemctl enable --now nginx
+          systemctl restart nginx
+
+  # --- Elastic IP for a stable URL -----------------------------------------
+  AppEip:
+    Type: AWS::EC2::EIP
+    Properties:
+      InstanceId: !Ref AppInstance
+      Tags:
+        - { Key: Project, Value: !Ref ProjectName }
+
+Outputs:
+  PublicIp:
+    Value: !Ref AppEip
+    Description: Elastic IP attached to the EC2 instance.
+  PublicUrl:
+    Value: !Sub "http://${AppEip}/"
+    Description: Open this URL in a browser (Basic Auth required).
+  InstanceId:
+    Value: !Ref AppInstance
+  BasicAuthUser:
+    Value: !Ref BasicAuthUser
+  BasicAuthPassSsmName:
+    Value: !Ref BasicAuthPassSsmName
+    Description: "Fetch the password with: aws ssm get-parameter --name <this> --with-decryption --query Parameter.Value --output text"

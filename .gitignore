@@ -1,0 +1,31 @@
+# Python
+__pycache__/
+*.pyc
+*.pyo
+.venv/
+venv/
+.env
+
+# YOLO outputs
+runs/
+weights/
+*.pt
+!yolov8n.pt
+
+# AWS / SageMaker
+.sagemaker/
+.aws/
+
+# OS
+.DS_Store
+Thumbs.db
+
+# IDE
+.vscode/
+.idea/
+
+# Node / Ops UI
+node_modules/
+app/web/dist/
+app/bundle-*.tar.gz
+logs/

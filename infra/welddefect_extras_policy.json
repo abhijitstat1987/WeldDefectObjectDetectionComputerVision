@@ -1,0 +1,17 @@
+{
+    "Version": "2012-10-17",
+    "Statement": [
+        {
+            "Effect": "Allow",
+            "Action": [
+                "servicequotas:GetServiceQuota",
+                "servicequotas:ListServiceQuotas",
+                "servicequotas:RequestServiceQuotaIncrease",
+                "servicequotas:ListRequestedServiceQuotaChangeHistory",
+                "cloudformation:*",
+                "application-autoscaling:*"
+            ],
+            "Resource": "*"
+        }
+    ]
+}
